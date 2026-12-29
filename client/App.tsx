@@ -1,14 +1,16 @@
-import { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { router, useFocusEffect } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import { games } from './games';
+import {Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import GameReview from './GameReview';
-import React from 'react';
+import { games, type Game } from './games';
+import IGDBSearch from './IGDBSearch';
+import { useSavedIGDBGames } from './useSavedIGDBGames';
 
-// Keep the original key so we can still read older Want to Play saves.
-// Ratings get their own key because they can change independently of status.
+const CATALOG_URL = 'http://localhost:8080/games';
+
+// Keep the original key so older Want to Play saves still load.
 const WANT_TO_PLAY_KEY = 'gamebox:want-to-play';
 const RATINGS_KEY = 'gamebox:ratings';
 
@@ -20,7 +22,7 @@ type PlayStatus = (typeof playStatuses)[number];
 type StatusFilter = (typeof statusFilters)[number];
 type Rating = (typeof ratingOptions)[number];
 
-// Both objects use game IDs as keys. A missing key means nothing was set.
+// Both maps use the game ID as the key. A missing key means nothing was set.
 type GameStatuses = Partial<Record<string, PlayStatus>>;
 type GameRatings = Partial<Record<string, Rating>>;
 
@@ -30,7 +32,7 @@ function parseSavedStatuses(saved: string | null): GameStatuses {
   const data: unknown = JSON.parse(saved);
   const statuses: GameStatuses = {};
 
-  // The first version saved an array of IDs. Every ID meant Want to Play.
+  // The first version saved a list of IDs. Every ID meant Want to Play.
   if (Array.isArray(data)) {
     for (const id of data) {
       if (typeof id === 'string') {
@@ -45,7 +47,7 @@ function parseSavedStatuses(saved: string | null): GameStatuses {
     throw new Error('Invalid saved play statuses');
   }
 
-  // Newer saves map each game ID to a status. Keep the values the UI supports.
+  // Newer saves have one status per ID. Keep the options the UI supports.
   for (const [id, value] of Object.entries(data)) {
     const status = playStatuses.find((option) => option === value);
 
@@ -68,7 +70,6 @@ function parseSavedRatings(saved: string | null): GameRatings {
 
   const ratings: GameRatings = {};
 
-  // Only keep ratings that match one of our five buttons.
   for (const [id, value] of Object.entries(data)) {
     const rating = ratingOptions.find((option) => option === value);
 
@@ -80,7 +81,7 @@ function parseSavedRatings(saved: string | null): GameRatings {
   return ratings;
 }
 
-export default function App({ gameId }: { gameId?: string } = {}) {
+export default function App({ game: selectedGame }: { game?: Game } = {}) {
   const [gameStatuses, setGameStatuses] = useState<GameStatuses>({});
   const [gameRatings, setGameRatings] = useState<GameRatings>({});
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('All');
@@ -89,17 +90,80 @@ export default function App({ gameId }: { gameId?: string } = {}) {
   const [isSaving, setIsSaving] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
 
-  // The details route passes a game ID. Discover opens without one.
-  const selectedGame = games.find((game) => game.id === gameId);
+  // On web, null means we're still waiting for Go. An empty array is a valid result.
+  // Keep the bundled catalog on phones until they can reach the Go server.
+  const [catalog, setCatalog] = useState<Game[] | null>(
+    Platform.OS === 'web' ? null : games
+  );
+  const [catalogError, setCatalogError] = useState(false);
 
-  // Choose the status list first so search only looks through that list.
+  // A game ID means we're on the details route. Details still use games.ts.
+  // Details receives a game from the route. Discover opens without one.
+  const gameId = selectedGame?.id;
+
+  useEffect(() => {
+    // Only Discover in the browser needs to fetch the list right now.
+    if (Platform.OS !== 'web' || gameId !== undefined) return;
+
+    const controller = new AbortController();
+
+    async function loadCatalog() {
+      try {
+        const response = await fetch(CATALOG_URL, {
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(`Catalog request failed: ${response.status}`);
+        }
+
+        const data: Game[] = await response.json();
+
+        if (!controller.signal.aborted) {
+          setCatalog(data);
+        }
+      } catch {
+        // Canceling a request during cleanup isn't an error the user needs to see.
+        if (!controller.signal.aborted) {
+          setCatalogError(true);
+        }
+      }
+    }
+
+    void loadCatalog();
+
+    return () => {
+      controller.abort();
+    };
+  }, [gameId]);
+
+  // Pick a status first, then search through that list.
+  const catalogGames = catalog ?? [];
+
+// Our saved IDs look like "igdb-740". Go's details endpoint takes "740".
+const savedIGDBIds =
+  Platform.OS === 'web' && !selectedGame && statusFilter !== 'All'
+    ? Object.keys(gameStatuses)
+        .filter(
+          (id) =>
+            /^igdb-\d+$/.test(id) && gameStatuses[id] === statusFilter
+        )
+        .map((id) => id.slice('igdb-'.length))
+        .join(',')
+    : '';
+
+  const savedIGDB = useSavedIGDBGames(savedIGDBIds, CATALOG_URL);
+
   const gamesInView =
     statusFilter === 'All'
-      ? games
-      : games.filter((game) => gameStatuses[game.id] === statusFilter);
-
-  // Extra spaces and capital letters shouldn't change the results.
+      ? catalogGames
+      : [...catalogGames, ...savedIGDB.games].filter(
+          (game) => gameStatuses[game.id] === statusFilter
+        );
+        
   const normalizedQuery = searchQuery.trim().toLowerCase();
+  const igdbQuery = searchQuery.trim();
+  const searchIGDB = Platform.OS === 'web' && statusFilter === 'All' && igdbQuery.length > 0;
   const visibleGames = gamesInView.filter((game) =>
     game.title.toLowerCase().includes(normalizedQuery)
   );
@@ -112,13 +176,12 @@ export default function App({ gameId }: { gameId?: string } = {}) {
 
       async function loadGameActivity() {
         try {
-          // Read both together whenever the current screen comes into view.
+          // Reload when we come back to a screen so it sees edits made elsewhere.
           const [savedStatuses, savedRatings] = await Promise.all([
             AsyncStorage.getItem(WANT_TO_PLAY_KEY),
             AsyncStorage.getItem(RATINGS_KEY),
           ]);
 
-          // The user might have left the screen while storage was loading.
           if (!active) return;
 
           const statuses = parseSavedStatuses(savedStatuses);
@@ -143,10 +206,9 @@ export default function App({ gameId }: { gameId?: string } = {}) {
   );
 
   async function togglePlayStatus(id: string, status: PlayStatus) {
-    // Copy the object before changing one game's entry.
+    // Copy the map before changing one entry. Tapping the same status clears it.
     const nextStatuses = { ...gameStatuses };
 
-    // Tapping the selected status clears it.
     if (nextStatuses[id] === status) {
       delete nextStatuses[id];
     } else {
@@ -157,7 +219,7 @@ export default function App({ gameId }: { gameId?: string } = {}) {
     setStorageError(null);
 
     try {
-      // Update the screen once the save goes through.
+      // Show the new selection after the save goes through.
       await AsyncStorage.setItem(
         WANT_TO_PLAY_KEY,
         JSON.stringify(nextStatuses)
@@ -194,7 +256,7 @@ export default function App({ gameId }: { gameId?: string } = {}) {
   }
 
   function goBackToDiscover() {
-    // A game link opened directly might have no previous screen.
+    // A game opened from a direct link may have no previous screen.
     if (router.canGoBack()) {
       router.back();
     } else {
@@ -202,10 +264,10 @@ export default function App({ gameId }: { gameId?: string } = {}) {
     }
   }
 
-  // Wait for the old data to load before letting a button overwrite it.
+  // Wait for saved activity to load before letting the buttons overwrite it.
   const activityButtonsDisabled = !storageReady || isSaving;
 
-    return (
+  return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
       {storageError && <Text style={styles.year}>{storageError}</Text>}
 
@@ -283,10 +345,10 @@ export default function App({ gameId }: { gameId?: string } = {}) {
             })}
           </View>
 
-          {/* The game ID gives each game its own review editor and saved text. */}
+          {/* Reset the editor if we switch to another game's details. */}
           <GameReview key={selectedGame.id} gameId={selectedGame.id} />
         </View>
-      ) : (
+            ) : (
         <>
           <Text accessibilityRole="header" style={styles.heading}>
             Discover
@@ -301,6 +363,7 @@ export default function App({ gameId }: { gameId?: string } = {}) {
             style={[styles.card, styles.title]}
           />
 
+          {/* This loop only makes the four filter buttons. */}
           <View style={styles.buttonRow}>
             {statusFilters.map((filter) => {
               const isSelected = statusFilter === filter;
@@ -329,40 +392,76 @@ export default function App({ gameId }: { gameId?: string } = {}) {
             })}
           </View>
 
-          {/* An empty list and a search with no matches get different messages. */}
-          {visibleGames.length === 0 && (
-            <Text style={styles.year}>
-              {gamesInView.length === 0
-                ? 'No games in this list yet.'
-                : 'No games match your search.'}
-            </Text>
-          )}
+          {/* Pick one list to show after all four buttons are rendered. */}
+          {searchIGDB ? (
+            <IGDBSearch
+              key={igdbQuery}
+              query={igdbQuery}
+              catalogUrl={CATALOG_URL}
+              gameStatuses={gameStatuses}
+              gameRatings={gameRatings}
+            />
+          ) : (
+            <>
+              {catalog === null && !catalogError && (
+                <Text style={styles.year}>Loading games…</Text>
+              )}
 
-          {visibleGames.map((game) => {
-            const status = gameStatuses[game.id];
-            const rating = gameRatings[game.id];
-
-            return (
-              <Pressable
-                key={game.id}
-                accessibilityRole="button"
-                onPress={() =>
-                  router.push({
-                    pathname: '/games/[id]',
-                    params: { id: game.id },
-                  })
-                }
-                style={styles.card}
-              >
-                <Text style={styles.title}>{game.title}</Text>
+              {catalogError && (
                 <Text style={styles.year}>
-                  {game.year}
-                  {status ? ` · ${status}` : ''}
-                  {rating !== undefined ? ` · ${rating}/5` : ''}
+                  Could not load games. Make sure the Go server is running,
+                  then refresh.
                 </Text>
-              </Pressable>
-            );
-          })}
+              )}
+
+              {savedIGDB.loading && (
+              <Text style={styles.year}>Loading saved games…</Text>
+              )}
+
+              {savedIGDB.failed && (
+                <Text style={styles.year}>
+                  Some saved games could not be loaded. Check that Go is running.
+                </Text>
+              )}
+
+              {catalog !== null &&
+                !savedIGDB.loading &&
+                !savedIGDB.failed &&
+                visibleGames.length === 0 && (
+                  <Text style={styles.year}>
+                    {gamesInView.length === 0
+                      ? 'No games in this list yet.'
+                      : 'No games match your search.'}
+                  </Text>
+                )}
+
+              {visibleGames.map((game) => {
+                const status = gameStatuses[game.id];
+                const rating = gameRatings[game.id];
+
+                return (
+                  <Pressable
+                    key={game.id}
+                    accessibilityRole="button"
+                    onPress={() =>
+                      router.push({
+                        pathname: '/games/[id]',
+                        params: { id: game.id },
+                      })
+                    }
+                    style={styles.card}
+                  >
+                    <Text style={styles.title}>{game.title}</Text>
+                    <Text style={styles.year}>
+                      {game.year}
+                      {status ? ` · ${status}` : ''}
+                      {rating !== undefined ? ` · ${rating}/5` : ''}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </>
+          )}
         </>
       )}
 
@@ -412,7 +511,7 @@ const styles = StyleSheet.create({
     marginTop: 8,
     marginBottom: 8,
   },
-  // Filters and ratings can wrap onto another row on smaller screens.
+  // Let the filters and rating buttons wrap on smaller screens.
   buttonRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
